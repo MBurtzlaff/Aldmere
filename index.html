@@ -10110,7 +10110,7 @@ function setupMapBack(){
 
 (function(){ const _sm=typeof showMenu==='function'?showMenu:null; if(!_sm) return;
   showMenu=function(){ const r=_sm.apply(this,arguments);
-    try{ const sub=document.querySelector('#menu .subtitle'); if(sub) sub.textContent='v6.12.0 · Six factions · heroes, armies and hard choices'; }catch(e){}
+    try{ const sub=document.querySelector('#menu .subtitle'); if(sub) sub.textContent='v6.12.1 · Six factions · heroes, armies and hard choices'; }catch(e){}
     return r; };
 })();
 
@@ -10710,7 +10710,7 @@ function openChallenges(){ chList(); }
 
 // menu button
 (function(){ const _sm=showMenu; showMenu=function(){ const r=_sm.apply(this,arguments); try{ const row=document.querySelector('#menu .menu-row'); if(row && !row.querySelector('#mn-chal')){ const b=document.createElement('button'); b.className='btn big'; b.id='mn-chal'; b.textContent='⚔ Battle Challenges'; b.onclick=openChallenges; const camp=row.querySelector('#mn-camp'); row.insertBefore(b,camp?camp.nextSibling:(row.children[1]||null)); }
-    const sub=document.querySelector('#menu .subtitle'); if(sub) sub.textContent='v6.12.0 · Six factions · heroes, armies and hard choices'; }catch(e){} return r; }; })();
+    const sub=document.querySelector('#menu .subtitle'); if(sub) sub.textContent='v6.12.1 · Six factions · heroes, armies and hard choices'; }catch(e){} return r; }; })();
 
 // saves: personal bests travel with Export saves; import keeps the better score per challenge
 { const _c=collectSaveBundle; collectSaveBundle=function(){ const b=_c.apply(this,arguments); try{ const c=localStorage.getItem(CH_KEY); if(c) b.challenges=c; }catch(e){} return b; };
@@ -10722,5 +10722,82 @@ function openChallenges(){ chList(); }
 
 // ---- headless helpers for tests/sims (not used by the game) ----
 window.chSimBattle=function(id, policy){ const sc=chById(id); CH.sim=policy||null; try{ chStart(sc,null,false); let guard=0; return runBattle().then(()=>{ const sco=chScore(); CH.sim=null; const R=CH.run; CH.run=null; return {won:sco.stats.won,score:sco.total,grade:sco.grade,turns:R.turns,army:sco.stats.army}; }); }catch(e){ CH.sim=null; throw e; } };
+
+// ---- 32_v6121.js ----
+// ===================== v6.12.1: battle zoom that really zooms + taps land on the right hex =====================
+// Root cause (Mike: "touch screen not calibrated to the correct hexagon" / "still can't zoom in on battles"):
+//   v6.6 drew the zoomed battle by hooking ctx.clearRect inside combatFrame, but combatFrame never calls
+//   clearRect (it paints the backdrop with drawImage). So pinch / ＋ / － / one-finger drag changed CV.z and
+//   CV.panX/Y — which hexAtPixel DOES use — while the picture stayed unzoomed. After any pinch, button press or
+//   drag, every tap was mapped through a zoom the player could not see, so it hit the wrong hex.
+//   Also: meleeFrom (which side you attack from) compared screen coords with world hex coords when zoomed,
+//   and the confirming 2nd tap could choose a different attack side than the 1st tap previewed.
+// Fix: apply the zoom/pan transform around the whole frame; one screen<->world mapping used by drawing and by
+// every tap; pointer coords taken from clientX/Y against the canvas' real box (robust to CSS scaling); the
+// confirming tap reuses the previewed point; pan is clamped so the field can't be lost; ＋/－ keep the centre.
+const V6121={ ZMIN:0.7, ZMAX:2.4, prev:null };
+function v6121Zoomed(){ return (CV.z||1)!==1||!!CV.panX||!!CV.panY; }
+function v6121ScreenFromWorld(wx,wy){ const cv=CV.cv, z=CV.z||1, cx=(cv?cv.width:0)/2, cy=(cv?cv.height:0)/2;
+  return {x:cx+z*(wx+(CV.panX||0)-cx), y:cy+z*(wy+(CV.panY||0)-cy)}; }
+function v6121ClampPan(){ const cv=CV.cv; if(!cv) return; const z=CV.z||1, cx=cv.width/2, cy=cv.height/2, mx=cv.width*0.08, my=cv.height*0.08;
+  // keep the visible window inside the battlefield (plus a small margin)
+  const lx=Math.abs(cx-cx/z)+mx, ly=Math.abs(cy-cy/z)+my;
+  if(!isFinite(CV.panX)) CV.panX=0; if(!isFinite(CV.panY)) CV.panY=0;
+  CV.panX=Math.max(-lx,Math.min(lx,CV.panX||0)); CV.panY=Math.max(-ly,Math.min(ly,CV.panY||0)); }
+// canvas pixel coords for a DOM event, from the canvas' real on-screen box (never trusts offsetX)
+function v6121CanvasXY(e){ const cv=CV.cv; if(!cv||e==null) return {x:0,y:0};
+  if(e.clientX==null||e.clientY==null) return {x:e.offsetX||0,y:e.offsetY||0};
+  const r=cv.getBoundingClientRect(); const kx=r.width?cv.width/r.width:1, ky=r.height?cv.height/r.height:1;
+  return {x:(e.clientX-r.left)*kx, y:(e.clientY-r.top)*ky}; }
+
+// 1) draw: transform the whole frame by the zoom/pan the hit-testing already uses
+(function(){ const _cf=combatFrame; combatFrame=function(now){
+  if(!B||!CV.cv||!CV.ctx) return _cf(now);
+  v6121ClampPan();
+  if(V6121.prev&&CV.hover&&MOB&&MOB.cpend===V6121.prev.k){ const s=v6121ScreenFromWorld(V6121.prev.wx,V6121.prev.wy); CV.mouse={x:s.x,y:s.y}; }
+  if(!v6121Zoomed()) return _cf(now);
+  const ctx=CV.ctx, cv=CV.cv, z=CV.z||1, cx=cv.width/2, cy=cv.height/2;
+  ctx.save();
+  try{ ctx.setTransform(1,0,0,1,0,0); ctx.fillStyle='#0b0710'; ctx.fillRect(0,0,cv.width,cv.height);
+    if(z<1&&CV.bg){ ctx.globalAlpha=0.5; ctx.drawImage(CV.bg,0,0); ctx.globalAlpha=1; }
+    ctx.setTransform(z,0,0,z, cx-z*(cx-CV.panX), cy-z*(cy-CV.panY));
+    return _cf(now); }
+  finally{ ctx.restore(); } }; })();
+
+// 2) attack side: callers pass screen coords; hex positions are world coords
+(function(){ const _mf=meleeFrom; meleeFrom=function(u,target,mx,my){ if(v6121Zoomed()&&typeof combatWorldFromScreen==='function'){ const w=combatWorldFromScreen(mx,my); return _mf(u,target,w.x,w.y); } return _mf(u,target,mx,my); }; })();
+
+// 3) (an already-shimmed event passes straight through: handlers get wrapped at more than one layer)
+// every battle-canvas handler gets coords from the canvas' real box; the confirming tap reuses the preview
+function v6121Shim(e,xy){ return { __v6121:1, type:e.type, target:e.target, currentTarget:e.currentTarget, clientX:e.clientX, clientY:e.clientY, pageX:e.pageX, pageY:e.pageY,
+  offsetX:xy.x, offsetY:xy.y, button:e.button, buttons:e.buttons, pointerType:e.pointerType, shiftKey:e.shiftKey, ctrlKey:e.ctrlKey, altKey:e.altKey, metaKey:e.metaKey,
+  preventDefault(){ try{ e.preventDefault&&e.preventDefault(); }catch(_){} }, stopPropagation(){ try{ e.stopPropagation&&e.stopPropagation(); }catch(_){} } }; }
+function v6121WrapHandlers(){ const cv=CV.cv; if(!cv) return;
+  const oc=cv.onclick; if(oc&&!oc.__v6121){ const f=function(e){ if(!B||(e&&e.__v6121)) return oc.call(this,e); let xy=v6121CanvasXY(e);
+      const touch=(typeof touchRecent==='function'&&touchRecent(1200)&&typeof tapConfirmOn==='function'&&tapConfirmOn()&&!B.over);
+      let k=null; if(touch){ const hv=hexAtPixel(xy.x,xy.y); k=hv?hv.c+','+hv.r:null;
+        // confirming tap on the previewed hex: act exactly as previewed (same attack side), wherever in the hex it landed
+        if(k&&MOB.cpend===k&&V6121.prev&&V6121.prev.k===k){ const s=v6121ScreenFromWorld(V6121.prev.wx,V6121.prev.wy); xy={x:s.x,y:s.y}; } }
+      const before=MOB.cpend; const r=oc.call(this,v6121Shim(e,xy));
+      if(touch){ if(k&&MOB.cpend===k&&before!==k){ const w=typeof combatWorldFromScreen==='function'?combatWorldFromScreen(xy.x,xy.y):xy; V6121.prev={k,wx:w.x,wy:w.y}; } else if(MOB.cpend!==k) V6121.prev=null; if(!MOB.cpend) V6121.prev=null; }
+      return r; }; f.__v6121=1; cv.onclick=f; }
+  const om=cv.onmousemove; if(om&&!om.__v6121){ const f=function(e){ return om.call(this,(e&&e.__v6121)?e:v6121Shim(e,v6121CanvasXY(e))); }; f.__v6121=1; cv.onmousemove=f; }
+  const ox=cv.oncontextmenu; if(ox&&!ox.__v6121){ const f=function(e){ return ox.call(this,(e&&e.__v6121)?e:v6121Shim(e,v6121CanvasXY(e))); }; f.__v6121=1; cv.oncontextmenu=f; } }
+
+// 4) on-screen zoom buttons: ＋ / － zoom about the middle of the screen, Fit resets; bigger tap targets
+function v6121ZoomBy(f){ const cv=CV.cv; const z0=CV.z||1; const z=Math.max(V6121.ZMIN,Math.min(V6121.ZMAX,z0*f)); if(!cv){ CV.z=z; return; }
+  const cx=cv.width/2, cy=cv.height/2; const w=combatWorldFromScreen(cx,cy); CV.z=z; CV.panX=cx-w.x; CV.panY=cy-w.y; // keep the centre point still
+  if(Math.abs(z-1)<0.01){ CV.z=1; } v6121ClampPan(); if(typeof v69SuppressCombatTap==='function'){ MOB.cpend=null; } V6121.prev=null; }
+function v6121Buttons(){ try{ if(typeof v69EnsureCombatZoomButtons==='function') v69EnsureCombatZoomButtons(); }catch(_){}
+  const zin=document.getElementById('cb-zin'), zout=document.getElementById('cb-zout'), fit=document.getElementById('cb-fit');
+  if(zin&&!zin.__v6121){ zin.__v6121=1; zin.onclick=()=>v6121ZoomBy(1.25); zin.setAttribute('data-tip','Zoom in on the battlefield (or pinch with two fingers). Drag with one finger to look around.'); zin.setAttribute('aria-label','Zoom in'); zin.textContent='🔍＋ Zoom in'; }
+  if(zout&&!zout.__v6121){ zout.__v6121=1; zout.onclick=()=>v6121ZoomBy(1/1.25); zout.setAttribute('data-tip','Zoom out'); zout.setAttribute('aria-label','Zoom out'); zout.textContent='🔍－ Zoom out'; }
+  if(fit&&!fit.__v6121){ fit.__v6121=1; fit.onclick=()=>{ CV.z=1; CV.panX=0; CV.panY=0; V6121.prev=null; MOB.cpend=null; try{ layoutCombat(); }catch(_){} toast('Battle zoom reset'); }; fit.setAttribute('data-tip','Reset battle zoom: fit the whole battlefield on screen'); fit.setAttribute('aria-label','Reset zoom'); } }
+(function(){ const _oc=openCombatUI; openCombatUI=function(){ V6121.prev=null; const r=_oc.apply(this,arguments); try{ CV.z=1; CV.panX=0; CV.panY=0; v6121WrapHandlers(); v6121Buttons(); }catch(e){ console.error(e); } return r; }; })();
+(function(){ const _rc=refreshCombatUI; refreshCombatUI=function(){ const r=_rc.apply(this,arguments); try{ v6121WrapHandlers(); v6121Buttons(); }catch(e){} return r; }; })();
+(function(){ if(typeof combatFitZoom==='function'){ const _f=combatFitZoom; combatFitZoom=function(){ V6121.prev=null; return _f.apply(this,arguments); }; } })();
+
+// Version label
+(function(){ const _sm=showMenu; showMenu=function(){ const r=_sm.apply(this,arguments); try{ const sub=document.querySelector('#menu .subtitle'); if(sub) sub.textContent='v6.12.1 · Six factions · heroes, armies and hard choices'; }catch(e){} return r; }; })();
 
 </script></body></html>
